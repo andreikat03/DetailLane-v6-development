@@ -43,7 +43,7 @@ function checkedPhoto(envelope) {
  return p;
 }
 const publicPhoto = p => Object.fromEntries(PHOTO_FIELDS.filter(k=>p[k]!==undefined).map(k=>[k,p[k]]));
-function sameIdentity(a,b){return ['id','organization_id','job_id','object_path','mime_type','byte_size'].every(k=>a[k]===b[k]);}
+function sameIdentity(a,b){return ['id','organization_id','job_id','stage','uploaded_by','object_path','mime_type','byte_size'].every(k=>a[k]===b[k]);}
 function authorizedOrigin(origin) {
  try { const u=new URL(origin);return u.origin===origin&&!u.username&&!u.password&&(u.protocol==='https:'||u.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(u.hostname)); }catch{return false;}
 }
@@ -61,7 +61,7 @@ function createPhotoGateway({backend, allowedOrigins=[], randomUUID=()=>crypto.r
  }
  function headers(origin) {
   const h=new Headers({'Cache-Control':'private, no-store, max-age=0','Pragma':'no-cache','Expires':'0','Vary':'Authorization, Origin','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'",'Cross-Origin-Resource-Policy':'same-origin'});
-  if(origin&&origins.has(origin)){h.set('Access-Control-Allow-Origin',origin);h.set('Access-Control-Expose-Headers','X-Photo-Version, Content-Length, Vary');}
+  if(origin&&origins.has(origin)){h.set('Access-Control-Allow-Origin',origin);h.set('Access-Control-Expose-Headers','X-Photo-Version, Content-Length, Vary, Location');}
   return h;
  }
  function json(body,status,origin){const h=headers(origin);h.set('Content-Type','application/json; charset=utf-8');return new Response(JSON.stringify(body),{status,headers:h});}
@@ -103,28 +103,45 @@ function createPhotoGateway({backend, allowedOrigins=[], randomUUID=()=>crypto.r
     if(!/^application\/json(?:;|$)/i.test(request.headers.get('content-type')||''))fail('UNSUPPORTED_MEDIA');
     const bytes=await limitedBytes(request.body,2048,request.headers.get('content-length'));let value;
     try{value=JSON.parse(new TextDecoder().decode(bytes));}catch{fail('INVALID');}
-    if(!object(value)||Object.keys(value).some(k=>!['jobId','stage','mimeType','byteSize'].includes(k))||!validId(value.jobId)||!['before','after'].includes(value.stage)||!MIME.has(value.mimeType)||!Number.isSafeInteger(value.byteSize)||value.byteSize<1||value.byteSize>MAX_PHOTO_BYTES)fail('INVALID');
-    const id=randomUUID();if(!validId(id))fail('RESPONSE_INVALID');
+    if(!object(value)||Object.keys(value).some(k=>!['jobId','stage','mimeType','byteSize','photoId'].includes(k))||!validId(value.jobId)||!['before','after'].includes(value.stage)||!MIME.has(value.mimeType)||!Number.isSafeInteger(value.byteSize)||value.byteSize<1||value.byteSize>MAX_PHOTO_BYTES)fail('INVALID');
+    const supplied=Object.hasOwn(value,'photoId');
+    if(supplied&&!validId(value.photoId))fail('INVALID');
+    const id=supplied?value.photoId:randomUUID();if(!validId(id))fail('RESPONSE_INVALID');
     let photo;
     try{photo=await rpc(actor,'reserve',{p_photo_id:id,p_job_id:value.jobId,p_stage:value.stage,p_mime_type:value.mimeType,p_byte_size:value.byteSize});}
     catch(error){
-     if(error instanceof PhotoError&&['FORBIDDEN','INVALID','CONFLICT','BOUNDARY_INACTIVE','NOT_FOUND'].includes(error.code))throw error;
-     try{photo=await rpc(actor,'inspect',{p_photo_id:id});}catch{fail('ORPHAN_RECONCILIATION',{photoId:id});}
-     if(photo.id!==id||photo.job_id!==value.jobId||photo.stage!==value.stage||photo.mime_type!==value.mimeType||photo.byte_size!==value.byteSize||photo.state!=='pending'||photo.uploaded_by!==actor.id)fail('ORPHAN_RECONCILIATION',{photoId:id});
+     const conflict=error instanceof PhotoError&&error.code==='CONFLICT';
+     if(error instanceof PhotoError&&(['FORBIDDEN','INVALID','BOUNDARY_INACTIVE','NOT_FOUND'].includes(error.code)||conflict&&!supplied))throw error;
+     const unresolved=()=>{if(conflict)throw error;fail('ORPHAN_RECONCILIATION',{photoId:id});};
+     try{photo=await rpc(actor,'inspect',{p_photo_id:id});}catch{unresolved();}
+     const stateMatches=photo.state==='pending'||supplied&&photo.state==='ready';
+     if(photo.id!==id||photo.job_id!==value.jobId||photo.stage!==value.stage||photo.mime_type!==value.mimeType||photo.byte_size!==value.byteSize||!stateMatches||photo.uploaded_by!==actor.id)unresolved();
     }
-    return json({photo:publicPhoto(photo)},201,origin);
+    return json({photo:publicPhoto(photo)},photo.state==='ready'?200:201,origin);
    }
    const id=match[1];
    if(reconcile){
     const envelope=await backend.rpc(actor.id,'reconcile_inspect',{p_photo_id:id});const photo=checkedPhoto(envelope);
-    if(photo.id!==id||photo.version!==expected)fail('CONFLICT');
+    if(photo.id!==id)fail('CONFLICT');
+    if(photo.state==='ready'&&photo.version===expected+1)return json({photo:publicPhoto(photo)},200,origin);
+    if(photo.version!==expected)fail('CONFLICT');
     const operationId=envelope.upload_intent?.operation_id;
     if(photo.state!=='pending'||!validId(operationId))fail('CONFLICT');
     try{
      const file=await backend.download(PHOTO_BUCKET,photo.object_path);const bytes=await limitedBytes(file.body,MAX_PHOTO_BYTES,file.length);
      if(file.mimeType!==photo.mime_type||bytes.length!==photo.byte_size||!matchesMime(bytes,photo.mime_type))fail('RESPONSE_INVALID');
     }catch{fail('ORPHAN_RECONCILIATION',{photoId:id,version:photo.version});}
-    const ready=await rpc(actor,'reconcile_finalize',{p_photo_id:id,p_expected_version:expected,p_operation_id:operationId});
+    let ready;
+    try{ready=await rpc(actor,'reconcile_finalize',{p_photo_id:id,p_expected_version:expected,p_operation_id:operationId});}
+    catch(error){
+     if(error instanceof PhotoError&&!['NETWORK','RESPONSE_INVALID','CONFLICT'].includes(error.code))throw error;
+     // Keep the management-only recheck after a lost finalize response.
+     const latest=checkedPhoto(await backend.rpc(actor.id,'reconcile_inspect',{p_photo_id:id}));
+     if(!sameIdentity(photo,latest)||latest.state!=='ready'||latest.version!==expected+1)
+      fail('ORPHAN_RECONCILIATION',{photoId:id,version:photo.version});
+     ready=latest;
+    }
+    if(!sameIdentity(photo,ready)||ready.version!==expected+1)fail('RESPONSE_INVALID');
     return json({photo:publicPhoto(ready)},200,origin);
    }
    if(method==='GET'){
@@ -171,7 +188,7 @@ function createPhotoGateway({backend, allowedOrigins=[], randomUUID=()=>crypto.r
 }
 
 /** Privileged transport, server-only. Every request uses the configured origin. */
-const KNOWN_SQL = {'42501':'FORBIDDEN','40001':'CONFLICT','22023':'INVALID','23514':'INVALID','23503':'CONFLICT','55000':'BOUNDARY_INACTIVE','P0002':'NOT_FOUND','02000':'NOT_FOUND'};
+const KNOWN_SQL = {'42501':'FORBIDDEN','40001':'CONFLICT','22023':'INVALID','23514':'INVALID','23505':'CONFLICT','23503':'CONFLICT','55000':'BOUNDARY_INACTIVE','P0002':'NOT_FOUND','02000':'NOT_FOUND'};
 function createSupabasePhotoBackend({url,expectedProjectRef,publishableKey,serverKey,fetchImpl=fetch,allowLocal=false}) {
  let origin;
  try{
@@ -237,6 +254,8 @@ function createSupabasePhotoBackend({url,expectedProjectRef,publishableKey,serve
   }
  };
 }
+
+export {createPhotoGateway};
 
 /** Explicit standalone launcher. Never imported by the application. */
 function bodyStream(incoming){
